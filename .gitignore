@@ -8,3 +8,10 @@ duty_data.json
 *.xlsx
 app.py.bak
 *.bak
+.idea/
+*.xlsx
+app.py.bak
+*.bak
+__pycache__/
+venv/
+.DS_Store
