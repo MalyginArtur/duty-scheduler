@@ -1,0 +1,30 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.8'
+
+      - name: Установка зависимостей
+        run: |
+          pip install openpyxl pyinstaller
+
+      - name: Сборка exe
+        run: |
+          pyinstaller --onefile --windowed --name DutyScheduler app.py
+
+      - name: Загрузка результата
+        uses: actions/upload-artifact@v4
+        with:
+          name: DutyScheduler-exe
+          path: dist/DutyScheduler.exe
