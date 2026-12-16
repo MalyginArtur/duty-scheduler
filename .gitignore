@@ -1,0 +1,10 @@
+venv/
+build/
+dist/
+__pycache__/
+*.spec
+duty_data.json
+.idea/
+*.xlsx
+app.py.bak
+*.bak
