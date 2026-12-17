@@ -90,20 +90,23 @@ def build_schedule(employees, year, month, absences=None):
     prev = None
     for d in days:
         c = cat_of_weekday(d.weekday())
-        candidates = [e for e in employees if not is_absent(e["name"], d)]
+        candidates = [e for e in employees
+                      if not is_absent(e["name"], d) and e["name"] != prev]
         if not candidates:
-            # все отсутствуют - день остаётся пустым
-            schedule.append((d, ""))
-            prev = None
-            continue
+            available = [e for e in employees if not is_absent(e["name"], d)]
+            if not available:
+                # все отсутствуют - день остаётся пустым
+                schedule.append((d, ""))
+                prev = None
+                continue
+            # вчерашний дежурный - единственный доступный: правило нарушить придётся
+            candidates = available
         best, best_cost = None, None
         for e in candidates:
             name = e["name"]
             # чем меньше накоплено относительно целевого уровня - тем выше приоритет
             cost = (total[name] + 1) / (target_total + 1e-9)
             cost += (cat[name][c] + 1) / (target_cat[c] + 1e-9)
-            if prev == name:
-                cost += 0.9          # штраф за дежурство два дня подряд
             cost += random.random() * 1e-6   # снимает ничьи, результат живой
             if best_cost is None or cost < best_cost:
                 best, best_cost = name, cost
