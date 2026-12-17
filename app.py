@@ -57,7 +57,7 @@ CONFIG_PATH = os.path.join(app_dir(), "duty_data.json")
 
 
 # ---------------------------------------------------------------- алгоритм --
-def build_schedule(employees, year, month):
+def build_schedule(employees, year, month, absences=None):
     """Распределяет все дни месяца по сотрудникам с максимальной равномерностью.
     employees: список {"name": str, "counts": [чт, пт, сб, вс, будни]}
     Возвращает список (дата, имя).
@@ -80,12 +80,24 @@ def build_schedule(employees, year, month):
     cat = {e["name"]: list(e["counts"]) for e in employees}
     total = {e["name"]: sum(e["counts"]) for e in employees}
 
+    def is_absent(name, d):
+        for a in absences:
+            if a["name"] == name and a["start"] <= d.isoformat() <= a["end"]:
+                return True
+        return False
+
     schedule = []
     prev = None
     for d in days:
         c = cat_of_weekday(d.weekday())
+        candidates = [e for e in employees if not is_absent(e["name"], d)]
+        if not candidates:
+            # все отсутствуют - день остаётся пустым
+            schedule.append((d, ""))
+            prev = None
+            continue
         best, best_cost = None, None
-        for e in employees:
+        for e in candidates:
             name = e["name"]
             # чем меньше накоплено относительно целевого уровня - тем выше приоритет
             cost = (total[name] + 1) / (target_total + 1e-9)
@@ -243,6 +255,7 @@ class App(tk.Tk):
         self.employees = []      # [{"name": str, "counts": [5 int]}]
         self.schedule = None
         self.final_counts = {}
+        self.absences = []
         self._build_ui()
         self._load_config()
         self._fit_window()
@@ -314,6 +327,35 @@ class App(tk.Tk):
         btns.pack(fill="x", pady=(8, 0))
         ttk.Button(btns, text="Добавить / Обновить", command=self._add_or_update).pack(side="left", padx=2)
         ttk.Button(btns, text="Удалить выбранных", command=self._delete_selected).pack(side="left", padx=2)
+
+        # блок учёта отсутствий (отпуск, болезнь и т.п.)
+        absf = ttk.LabelFrame(left, text="Отсутствия (отпуск, болезнь и т.п.)", padding=6)
+        absf.pack(fill="x", pady=(8, 0))
+        ttk.Label(absf, text="Сотрудник:").grid(row=0, column=0, sticky="w")
+        self.abs_person = ttk.Combobox(absf, state="readonly", width=20)
+        self.abs_person.grid(row=0, column=1, sticky="we", padx=4)
+        ttk.Label(absf, text="Причина:").grid(row=0, column=2, sticky="w")
+        self.abs_reason = ttk.Combobox(absf, values=("Отпуск", "Болен", "Командировка", "Другое"), width=12)
+        self.abs_reason.grid(row=0, column=3, sticky="we", padx=4)
+        ttk.Label(absf, text="С:").grid(row=1, column=0, sticky="w")
+        self.abs_start = ttk.Entry(absf, width=10, justify="center")
+        self.abs_start.grid(row=1, column=1, sticky="w", padx=4)
+        ttk.Label(absf, text="По:").grid(row=1, column=2, sticky="w")
+        self.abs_end = ttk.Entry(absf, width=10, justify="center")
+        self.abs_end.grid(row=1, column=3, sticky="w", padx=4)
+        self.abs_start.insert(0, datetime.date.today().strftime("%d.%m.%Y"))
+        self.abs_end.insert(0, datetime.date.today().strftime("%d.%m.%Y"))
+        ttk.Button(absf, text="Добавить отсутствие", command=self._add_absence).grid(row=1, column=4, padx=4)
+        absf.columnconfigure(1, weight=1)
+        self.abs_tree = ttk.Treeview(absf, columns=("name", "reason", "start", "end"),
+                                     show="headings", height=4)
+        for col, text, w in (("name", "ФИО", 150), ("reason", "Причина", 95),
+                             ("start", "С", 80), ("end", "По", 80)):
+            self.abs_tree.heading(col, text=text)
+            self.abs_tree.column(col, width=w, anchor="w" if col in ("name", "reason") else "center")
+        self.abs_tree.grid(row=2, column=0, columnspan=5, sticky="we", pady=(6, 0))
+        ttk.Button(absf, text="Удалить выбранное", command=self._delete_absence).grid(
+            row=3, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
         # правая часть: результат
         right = ttk.LabelFrame(body, text="График", padding=6)
@@ -396,6 +438,7 @@ class App(tk.Tk):
             v = self.emp_tree.item(item)["values"]
             self.employees.append({"name": str(v[0]),
                                    "counts": [int(x) for x in v[1:6]]})
+        self._refresh_absence_names()
 
     # --- график ---
     def _get_month(self):
@@ -407,13 +450,21 @@ class App(tk.Tk):
             messagebox.showwarning("Внимание", "Добавьте хотя бы одного сотрудника.")
             return
         month, year = self._get_month()
-        self.schedule = build_schedule(self.employees, year, month)
+        self.schedule = build_schedule(self.employees, year, month, self.absences)
         self.sched_tree.delete(*self.sched_tree.get_children())
         for d, name in self.schedule:
             self.sched_tree.insert("", "end",
-                                   values=(d.strftime("%d.%m"), WEEKDAYS_FULL[d.weekday()], name))
+                                   values=(d.strftime("%d.%m"), WEEKDAYS_FULL[d.weekday()], name or "—"))
+        empty_days = [d for d, name in self.schedule if not name]
+        if empty_days:
+            messagebox.showwarning(
+                "Внимание",
+                "Нет доступных сотрудников на даты:\n" +
+                ", ".join(d.strftime("%d.%m") for d in empty_days))
         self.final_counts = {e["name"]: list(e["counts"]) for e in self.employees}
         for d, name in self.schedule:
+            if not name:
+                continue
             c = cat_of_weekday(d.weekday())
             self.final_counts[name][c] += 1
         self.stats_tree.delete(*self.stats_tree.get_children())
@@ -442,22 +493,71 @@ class App(tk.Tk):
             return
         messagebox.showinfo("Готово", "Файл сохранён:\n" + path)
 
+    # --- отсутствия ---
+    def _refresh_absence_names(self):
+        self.abs_person["values"] = [e["name"] for e in self.employees]
+        if self.employees and not self.abs_person.get():
+            self.abs_person.current(0)
+
+    def _sync_absences_tree(self):
+        self.abs_tree.delete(*self.abs_tree.get_children())
+        for a in self.absences:
+            self.abs_tree.insert("", "end",
+                                 values=(a["name"], a["reason"], a["start"], a["end"]))
+
+    def _add_absence(self):
+        name = self.abs_person.get().strip()
+        if not name:
+            messagebox.showwarning("Внимание", "Выберите сотрудника из списка.")
+            return
+        reason = self.abs_reason.get().strip() or "Без причины"
+        try:
+            start = datetime.datetime.strptime(self.abs_start.get().strip(), "%d.%m.%Y").date()
+            end = datetime.datetime.strptime(self.abs_end.get().strip(), "%d.%m.%Y").date()
+        except ValueError:
+            messagebox.showwarning("Внимание", "Даты вводите в формате дд.мм.гггг, например 01.05.2025.")
+            return
+        if end < start:
+            messagebox.showwarning("Внимание", "Дата окончания раньше даты начала.")
+            return
+        self.absences.append({"name": name, "reason": reason,
+                              "start": start.isoformat(), "end": end.isoformat()})
+        self._sync_absences_tree()
+        self._save_config()
+
+    def _delete_absence(self):
+        sel = self.abs_tree.selection()
+        if not sel:
+            messagebox.showwarning("Внимание", "Выберите запись в таблице отсутствий.")
+            return
+        del self.absences[self.abs_tree.index(sel[0])]
+        self._sync_absences_tree()
+        self._save_config()
+
     # --- сохранение данных ---
     def _save_config(self):
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(self.employees, f, ensure_ascii=False, indent=2)
+                json.dump({"employees": self.employees, "absences": self.absences},
+                          f, ensure_ascii=False, indent=2)
         except OSError:
             pass
 
     def _load_config(self):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                self.employees = json.load(f)
-            for e in self.employees:
-                self.emp_tree.insert("", "end", values=(e["name"], *e["counts"]))
+                data = json.load(f)
+            if isinstance(data, dict) and "employees" in data:
+                self.employees = data["employees"]
+                self.absences = data.get("absences", [])
+            else:
+                self.employees = data   # старый формат: просто список сотрудников
         except (OSError, ValueError, KeyError):
             pass
+        for e in self.employees:
+            self.emp_tree.insert("", "end", values=(e["name"], *e["counts"]))
+        self._sync_absences_tree()
+        self._refresh_absence_names()
 
 
 if __name__ == "__main__":
