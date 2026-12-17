@@ -27,4 +27,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DutyScheduler-exe
+          retention-days: 14
           path: dist/DutyScheduler.exe
