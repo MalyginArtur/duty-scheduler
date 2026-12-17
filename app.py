@@ -379,6 +379,8 @@ class App(tk.Tk):
         else:
             self.emp_tree.selection_remove(*self.emp_tree.selection())
             self.emp_tree.insert("", "end", values=(data["name"], *data["counts"]))
+            # при добавлении нового сотрудника очищаем строку ввода
+            self.name_entry.delete(0, "end")
         self._sync_from_tree()
         self._save_config()
 
