@@ -16,6 +16,16 @@ import random
 import sys
 
 import tkinter as tk
+
+# Windows: DPI-aware, чтобы размеры окна и экрана совпадали при масштабе 125-150%
+import ctypes
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 from tkinter import ttk, messagebox, filedialog
 
 try:
@@ -253,6 +263,11 @@ class App(tk.Tk):
         style = ttk.Style()
         style.configure("Treeview", rowheight=30, font=("DejaVu Sans", 11))
         style.configure("Treeview.Heading", font=("DejaVu Sans", 11, "bold"))
+        # кнопки пакуются первыми со стороны низа, чтобы pack не обрезал их при нехватке места
+        bottom = ttk.Frame(self, padding=6)
+        bottom.pack(side="bottom", fill="x")
+        ttk.Button(bottom, text="Составить график", command=self._build).pack(side="left")
+        ttk.Button(bottom, text="Экспорт в Excel", command=self._export).pack(side="left", padx=8)
         top = ttk.Frame(self, padding=6)
         top.pack(fill="x")
         ttk.Label(top, text="Месяц:").pack(side="left")
@@ -305,24 +320,20 @@ class App(tk.Tk):
         right.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
         self.sched_tree = ttk.Treeview(right, columns=("date", "wd", "name"),
-                                       show="headings", height=16)
+                                       show="headings", height=11)
         for col, text, w in (("date", "Дата", 90), ("wd", "День", 100), ("name", "Дежурный", 160)):
             self.sched_tree.heading(col, text=text)
             self.sched_tree.column(col, width=w, anchor="center" if col != "name" else "w")
         self.sched_tree.pack(fill="both", expand=True)
 
         self.stats_tree = ttk.Treeview(right, columns=("name",) + tuple(CAT_LABELS) + ("total",),
-                                       show="headings", height=6)
+                                       show="headings", height=4)
         for col, text in (("name", "Итог: ФИО"),) + tuple((c, c) for c in CAT_LABELS) + (("total", "Всего"),):
             self.stats_tree.heading(col, text=text)
             self.stats_tree.column(col, width=60 if col != "name" else 160,
                                    anchor="center" if col != "name" else "w")
         self.stats_tree.pack(fill="x", pady=(8, 0))
 
-        bottom = ttk.Frame(self, padding=6)
-        bottom.pack(fill="x")
-        ttk.Button(bottom, text="Составить график", command=self._build).pack(side="left")
-        ttk.Button(bottom, text="Экспорт в Excel", command=self._export).pack(side="left", padx=8)
 
     # --- данные сотрудников ---
     def _on_select_employee(self, _event=None):
