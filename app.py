@@ -54,6 +54,13 @@ WEEKDAYS_FULL = ["понедельник", "вторник", "среда", "че
 WD_ABBR = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 DEFAULT_TYPES = ["Х"]
 DASHES = ("-", "—", "–")
+CAT_LABELS = ["Чт", "Пт", "Сб", "Вс", "Будни"]
+CAT_FULL = ["Четверги", "Пятницы", "Субботы", "Воскресенья", "Будни (Пн-Ср)"]
+
+
+def cat_of_weekday(wd):
+    """Категория дня: 0=Чт, 1=Пт, 2=Сб, 3=Вс, 4=будни (Пн-Ср)."""
+    return {3: 0, 4: 1, 5: 2, 6: 3}.get(wd, 4)
 
 
 def app_dir():
@@ -210,7 +217,7 @@ def build_schedule(employees, year, month, types, absences=None):
 
 
 # ------------------------------------------------------------------ экспорт --
-def export_excel(path, year, month, schedule, employees, act, final_counts):
+def export_excel(path, year, month, schedule, employees, act, final_matrix):
     wb = Workbook()
     thin = Side(style="thin", color="A6A6A6")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -300,14 +307,13 @@ def export_excel(path, year, month, schedule, employees, act, final_counts):
                 cell.fill = weekend_fill
             marks = by_day.get(d, {}).get(e["name"])
             cell.value = "+".join(marks) if marks else None
+        totals = [sum(final_matrix.get(e["name"], {}).get(t, [0] * 5)) for t in act]
         for i, t in enumerate(act):
-            cell = ws.cell(row=r, column=ndays + 2 + i,
-                           value=final_counts.get(e["name"], [0] * len(act))[i])
+            cell = ws.cell(row=r, column=ndays + 2 + i, value=totals[i])
             cell.border = border
             cell.alignment = center
             cell.fill = count_fill
-        cell = ws.cell(row=r, column=ndays + 2 + len(act),
-                       value=sum(final_counts.get(e["name"], [0] * len(act))))
+        cell = ws.cell(row=r, column=ndays + 2 + len(act), value=sum(totals))
         cell.border = border
         cell.alignment = center
         cell.fill = count_fill
@@ -316,22 +322,31 @@ def export_excel(path, year, month, schedule, employees, act, final_counts):
     ws.column_dimensions["A"].width = 28
     ws.freeze_panes = "B4"
 
-    # лист 2: сводка
+    # лист 2: сводка с разбивкой по типам и дням недели
     ws2 = wb.create_sheet("Сводка")
-    headers = ["ФИО"] + list(act) + ["Всего"]
+    headers = ["ФИО"]
+    for t in act:
+        headers += ["{}: {}".format(t, c) for c in CAT_LABELS] + ["{}: итог".format(t)]
+    headers.append("Всего")
     for col, text in enumerate(headers, 1):
         cell = ws2.cell(row=1, column=col, value=text)
         cell.font, cell.fill, cell.border, cell.alignment = bold, header_fill, border, center
     for r, e in enumerate(employees, 2):
-        row = [e["name"]] + final_counts.get(e["name"], [0] * len(act))
-        row.append(sum(final_counts.get(e["name"], [0] * len(act))))
+        row = [e["name"]]
+        tot = 0
+        for t in act:
+            vals = list(final_matrix.get(e["name"], {}).get(t, [0] * 5))
+            row += vals + [sum(vals)]
+            tot += sum(vals)
+        row.append(tot)
         for col, value in enumerate(row, 1):
             cell = ws2.cell(row=r, column=col, value=value)
             cell.border = border
             if col > 1:
                 cell.alignment = center
-    for i, col in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:len(headers)]):
-        ws2.column_dimensions[col].width = 30 if i == 0 else 11
+    for i in range(len(headers)):
+        ws2.column_dimensions[get_column_letter(i + 1)].width = \
+            28 if i == 0 else (8 if (i - 1) % 6 != 5 else 10)
     wb.save(path)
 
 
@@ -343,8 +358,9 @@ class App(tk.Tk):
         self.types = list(DEFAULT_TYPES)   # ["Х", "М1", ...]
         self.employees = []                # [{"name": str, "counts": [число или "-"]}]
         self.schedule = None               # [(дата, {тип: ФИО или ""})]
-        self.final_counts = {}
+        self.final_matrix = {}             # {ФИО: {тип: [чт, пт, сб, вс, будни]}}
         self.absences = []
+        self.stats = {}                    # {тип: {ФИО: [чт, пт, сб, вс, будни]}}
         self._act = []
         self._build_ui()
         self._load_config()
@@ -411,6 +427,7 @@ class App(tk.Tk):
         self.type_box = ttk.Combobox(tmf, state="readonly", width=8)
         self.type_box.pack(side="left")
         ttk.Button(tmf, text="Удалить", command=self._del_type).pack(side="left", padx=6)
+        ttk.Button(tmf, text="Ввод статистики", command=self._open_stats).pack(side="left", padx=(12, 0))
 
         # блок учёта отсутствий (отпуск, болезнь и т.п.)
         absf = ttk.LabelFrame(left, text="Отсутствия (отпуск, болезнь и т.п.)", padding=6)
@@ -522,6 +539,7 @@ class App(tk.Tk):
         self.types.append(t)
         for e in self.employees:
             e["counts"].append(0)     # новый тип сразу активен, баланс с нуля
+        self.stats.setdefault(t, {})
         self._refresh_type_ui()
         self._refresh_absence_names()
         self._save_config()
@@ -541,9 +559,106 @@ class App(tk.Tk):
         for e in self.employees:
             if i < len(e["counts"]):
                 del e["counts"][i]
+        self.stats.pop(t, None)
         self._refresh_type_ui()
         self._refresh_absence_names()
         self._save_config()
+
+    # --- ввод статистики по типам и дням недели ---
+    def _open_stats(self):
+        if not self.employees:
+            messagebox.showwarning("Внимание", "Сначала добавьте сотрудников.")
+            return
+        self._sync_from_tree()
+        win = tk.Toplevel(self)
+        win.title("Ввод статистики")
+        win.transient(self)
+        nb = ttk.Notebook(win, padding=4)
+        nb.pack(fill="both", expand=True)
+        self._stats_pending = {}
+        for t in self.types:
+            tab = ttk.Frame(nb, padding=4)
+            nb.add(tab, text=t)
+            cols = ("name", "Чт", "Пт", "Сб", "Вс", "Будни", "итог")
+            tree = ttk.Treeview(tab, columns=cols, show="headings", height=12)
+            for c, txt, w in (("name", "ФИО", 180), ("Чт", "Чт", 50), ("Пт", "Пт", 50),
+                              ("Сб", "Сб", 50), ("Вс", "Вс", 50),
+                              ("Будни", "Будни", 62), ("итог", "Итог", 62)):
+                tree.heading(c, text=txt)
+                tree.column(c, width=w, anchor="w" if c == "name" else "center",
+                            stretch=(c == "name"))
+            tree.pack(fill="both", expand=True)
+            tab_data = self.stats.setdefault(t, {})
+            ti = self.types.index(t)
+            for e in self.employees:
+                vals = list(tab_data.get(e["name"], [0] * 5))
+                vals = (vals + [0] * 5)[:5]
+                cnt = e["counts"][ti] if ti < len(e["counts"]) else 0
+                tree.insert("", "end", iid=e["name"],
+                            values=(e["name"], *vals, cnt))
+            tree.bind("<Double-1>",
+                      lambda ev, tr=tree, tp=t: self._stats_edit(tr, ev, tp))
+        fr = ttk.Frame(win, padding=6)
+        fr.pack(fill="x")
+        ttk.Button(fr, text="Сохранить",
+                   command=lambda: self._save_stats(win)).pack(side="left")
+        ttk.Button(fr, text="Отмена", command=win.destroy).pack(side="left", padx=8)
+        win.grab_set()
+
+    def _stats_edit(self, tree, event, t):
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if not row or col in ("", "#1"):
+            return
+        try:
+            ci = int(col[1:])
+        except ValueError:
+            return
+        if ci < 2 or ci > 6:      # редактируются только категории дня
+            return
+        col_id = tree["columns"][ci - 1]
+        box = tree.bbox(row, col_id)
+        if not box:
+            return
+        x, y, w, h = box
+        entry = ttk.Entry(tree, justify="center")
+        entry.place(x=x, y=y, width=w, height=h)
+        entry.insert(0, tree.set(row, col_id))
+        entry.focus_set()
+        done = [False]
+
+        def commit(_event=None):
+            if done[0]:
+                return
+            done[0] = True
+            v = parse_count(entry.get())
+            if v is None:
+                v = tree.set(row, col_id)   # некорректный ввод - оставляем как было
+            tree.set(row, col_id, str(v))
+            vals = [tree.set(row, c) for c in ("Чт", "Пт", "Сб", "Вс", "Будни")]
+            self._stats_pending[(t, row)] = vals
+            total = sum(int(v) for v in vals if not is_dash(v))
+            tree.set(row, "итог", str(total))
+            entry.destroy()
+
+        entry.bind("<Return>", commit)
+        entry.bind("<FocusOut>", commit)
+
+    def _save_stats(self, win):
+        for (t, name), vals in self._stats_pending.items():
+            self.stats.setdefault(t, {})[name] = list(vals)
+            if t not in self.types:
+                continue
+            idx = self.types.index(t)
+            numeric = [int(v) for v in vals if not is_dash(v)]
+            total = "-" if all(is_dash(v) for v in vals) else sum(numeric)
+            for e in self.employees:
+                if e["name"] == name and idx < len(e["counts"]):
+                    e["counts"][idx] = total
+        self._stats_pending = {}
+        self._reload_emp_tree()
+        self._save_config()
+        win.destroy()
 
     # --- данные сотрудников ---
     def _on_select_employee(self, _event=None):
@@ -645,27 +760,45 @@ class App(tk.Tk):
                                            WEEKDAYS_FULL[d.weekday()],
                                            *[assigned.get(t) or "—" for t in self._act]))
 
-        # итоги
-        self.final_counts = {e["name"]: [0] * len(self._act) for e in self.employees}
-        for d, assigned in schedule:
-            for ti, t in enumerate(self._act):
+        # итоги: по каждому активному типу с разбивкой по дням недели
+        self.final_matrix = {e["name"]: {t: [0] * 5 for t in self._act}
+                             for e in self.employees}
+        for e in self.employees:
+            for t in self._act:
+                stored = self.stats.get(t, {}).get(e["name"])
+                if stored:
+                    self.final_matrix[e["name"]][t] = [
+                        int(v) if not is_dash(v) else 0
+                        for v in (list(stored) + [0] * 5)[:5]]
+        for d, assigned in self.schedule:
+            for t in self._act:
                 nm = assigned.get(t)
                 if nm:
-                    self.final_counts[nm][ti] += 1
+                    self.final_matrix[nm][t][cat_of_weekday(d.weekday())] += 1
 
-        cols = ("name",) + tuple(self._act) + ("total",)
+        cols = ("name",)
+        for t in self._act:
+            cols += tuple("{}:{}".format(t, c) for c in CAT_LABELS) + ("{}:Σ".format(t),)
+        cols += ("total",)
         self.stats_tree.configure(columns=cols)
         self.stats_tree.heading("name", text="Итог: ФИО")
-        self.stats_tree.column("name", width=160, anchor="w")
-        for t in self._act:
-            self.stats_tree.heading(t, text=t)
-            self.stats_tree.column(t, width=60, anchor="center")
+        self.stats_tree.column("name", width=140, anchor="w")
+        for cid in cols[1:-1]:
+            self.stats_tree.heading(cid, text=cid)
+            self.stats_tree.column(cid, width=46, anchor="center", stretch=False)
         self.stats_tree.heading("total", text="Всего")
-        self.stats_tree.column("total", width=60, anchor="center")
+        self.stats_tree.column("total", width=52, anchor="center", stretch=False)
 
         self.stats_tree.delete(*self.stats_tree.get_children())
-        for name, counts in self.final_counts.items():
-            self.stats_tree.insert("", "end", values=(name, *counts, sum(counts)))
+        for e in self.employees:
+            row = [e["name"]]
+            tot = 0
+            for t in self._act:
+                vals = self.final_matrix[e["name"]][t]
+                row += vals + [sum(vals)]
+                tot += sum(vals)
+            row.append(tot)
+            self.stats_tree.insert("", "end", values=row)
 
         if warnings:
             messagebox.showwarning("Замечания", "\n".join(warnings))
@@ -693,7 +826,7 @@ class App(tk.Tk):
             return
         try:
             export_excel(path, year, month, self.schedule, self.employees,
-                         self._act, self.final_counts)
+                         self._act, self.final_matrix)
         except PermissionError:
             messagebox.showerror("Ошибка", "Файл открыт в Excel - закройте его и повторите экспорт.")
             return
@@ -746,7 +879,8 @@ class App(tk.Tk):
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump({"types": self.types,
                            "employees": self.employees,
-                           "absences": self.absences},
+                           "absences": self.absences,
+                           "stats": self.stats},
                           f, ensure_ascii=False, indent=2)
         except OSError:
             pass
@@ -769,6 +903,10 @@ class App(tk.Tk):
             self.employees = data          # совсем старый формат
             self.absences = []
             self.types = list(DEFAULT_TYPES)
+        st = data.get("stats") if isinstance(data, dict) else None
+        self.stats = {t: v for t, v in st.items()
+                      if t in self.types and isinstance(v, dict)} \
+            if isinstance(st, dict) else {}
         # выравнивание счётчиков и миграция старой 5-категорийной модели
         for e in self.employees:
             c = e.get("counts", [])
