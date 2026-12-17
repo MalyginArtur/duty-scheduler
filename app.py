@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-График дежурств.
-Составляет график на календарный месяц с максимальной равномерностью
-(в целом и по категориям: четверги, пятницы, субботы, воскресенья, будни)
-и экспортирует результат в Excel.
+График дежурств с настраиваемыми типами дежурств.
+
+Возможности:
+- типы дежурств настраиваются: старт с одного типа "Х", можно добавлять
+  ("Добавить дежурство") и удалять типы;
+- обозначение "-" в счётчике = нет данных. Тип, у которого "-" у всех сотрудников,
+  не рассчитывается и не отображается. Сотрудник с "-" по типу не накапливает
+  счётчик и ставится в последнюю очередь;
+- в каждый день назначается один сотрудник на каждый активный тип, все они -
+  разные люди;
+- сотрудник не ставится два дня подряд ни в один тип (в крайнем случае -
+  с предупреждением, приоритет - не оставлять дыр);
+- минимум сотрудников: 2 на каждый активный тип (1 тип -> 2, 2 типа -> 4, 3 -> 6);
+- учёт отсутствий (отпуск, болезнь и т.п.) - отсутствующие не назначаются;
+- экспорт в Excel.
+
 Проект: ~/PycharmProjects/Guard_duty
 """
 
@@ -16,6 +28,7 @@ import random
 import sys
 
 import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 # Windows: DPI-aware, чтобы размеры окна и экрана совпадали при масштабе 125-150%
 import ctypes
@@ -26,11 +39,11 @@ except Exception:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
-from tkinter import ttk, messagebox, filedialog
 
 try:
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.utils import get_column_letter
 except ImportError:
     Workbook = None
 
@@ -38,13 +51,9 @@ MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май"
           "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 WEEKDAYS_FULL = ["понедельник", "вторник", "среда", "четверг",
                  "пятница", "суббота", "воскресенье"]
-CAT_LABELS = ["Чт", "Пт", "Сб", "Вс", "Будни"]
-CAT_FULL = ["Четверги", "Пятницы", "Субботы", "Воскресенья", "Будни (Пн-Ср)"]
-
-
-# Категория дня: 0=Чт, 1=Пт, 2=Сб, 3=Вс, 4=будни (Пн, Вт, Ср)
-def cat_of_weekday(wd):
-    return {3: 0, 4: 1, 5: 2, 6: 3}.get(wd, 4)
+WD_ABBR = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+DEFAULT_TYPES = ["Х"]
+DASHES = ("-", "—", "–")
 
 
 def app_dir():
@@ -57,83 +66,151 @@ CONFIG_PATH = os.path.join(app_dir(), "duty_data.json")
 
 
 # ---------------------------------------------------------------- алгоритм --
-def build_schedule(employees, year, month, absences=None):
-    """Распределяет все дни месяца по сотрудникам с максимальной равномерностью.
-    employees: список {"name": str, "counts": [чт, пт, сб, вс, будни]}
-    Возвращает список (дата, имя).
+def is_dash(v):
+    """Счётчик '-'/пусто = нет данных."""
+    return str(v).strip() in DASHES
+
+
+def parse_count(text):
+    """Число из поля ввода; '-' -> '-', пусто -> 0, некорректно -> None."""
+    s = text.strip()
+    if s in DASHES:
+        return "-"
+    try:
+        v = int(s or "0")
+    except ValueError:
+        return None
+    return v if v >= 0 else None
+
+
+def active_types(employees, types):
+    """Типы, у которых хотя бы у одного сотрудника стоит число (не '-')."""
+    res = []
+    for i, t in enumerate(types):
+        for e in employees:
+            c = e["counts"][i] if i < len(e["counts"]) else "-"
+            if not is_dash(c):
+                res.append(t)
+                break
+    return res
+
+
+def min_employees_error(n_people, n_types):
+    """Сообщение об ошибке, если сотрудников меньше минимума; иначе None."""
+    need = 2 * n_types
+    if n_people < need:
+        return ("Недостаточно сотрудников: при {} тип(е/ах) дежурств нужно минимум "
+                "{} сотрудников, сейчас - {}. Добавьте сотрудников или удалите "
+                "лишние типы (тип с '-' у всех не учитывается)."
+                ).format(n_types, need, n_people)
+    return None
+
+
+def build_schedule(employees, year, month, types, absences=None):
+    """Распределяет дни месяца по активным типам дежурств.
+
+    Возвращает (schedule, warnings):
+      schedule - список (дата, {тип: ФИО или ""});
+      warnings - список строк-предупреждений (пустые дни, нарушения правил).
     """
-    n = len(employees)
-    if n == 0:
-        return []
+    absences = absences or []
+    warnings = []
+    act = active_types(employees, types)
+    if not act:
+        return [], ["Нет ни одного активного типа дежурств: заполните хотя бы "
+                    "один счётчик числом (не '-') у кого-нибудь из сотрудников."]
+
+    err = min_employees_error(len(employees), len(act))
+    if err:
+        return [], [err]
+
+    idx = {t: types.index(t) for t in act}
     ndays = calendar.monthrange(year, month)[1]
     days = [datetime.date(year, month, d) for d in range(1, ndays + 1)]
 
-    per_cat_days = [0] * 5
-    for d in days:
-        per_cat_days[cat_of_weekday(d.weekday())] += 1
+    # целевые уровни по каждому типу: считаются только по тем, у кого есть данные
+    targets = []
+    for t in act:
+        pool = [e for e in employees if not is_dash(e["counts"][idx[t]])]
+        existing = sum(int(e["counts"][idx[t]]) for e in pool)
+        targets.append((existing + len(days)) / max(1, len(pool)))
 
-    total_existing = sum(sum(e["counts"]) for e in employees)
-    target_total = (total_existing + ndays) / n
-    cat_existing = [sum(e["counts"][c] for e in employees) for c in range(5)]
-    target_cat = [(cat_existing[c] + per_cat_days[c]) / n for c in range(5)]
-
-    cat = {e["name"]: list(e["counts"]) for e in employees}
-    total = {e["name"]: sum(e["counts"]) for e in employees}
+    # текущие счётчики: у сотрудника с "-" по типу счётчик не растёт
+    cnt = {}
+    for e in employees:
+        cnt[e["name"]] = [int(e["counts"][idx[t]]) if not is_dash(e["counts"][idx[t]])
+                          else 0 for t in act]
+    dash_flag = {e["name"]: [is_dash(e["counts"][idx[t]]) for t in act]
+                 for e in employees}
 
     def is_absent(name, d):
         for a in absences:
-            if a["name"] == name and a["start"] <= d.isoformat() <= a["end"]:
+            if a.get("name") == name and a.get("start", "") <= d.isoformat() <= a.get("end", ""):
                 return True
         return False
 
     schedule = []
-    prev = None
+    prev = set()          # кто дежурил вчера (в любом типе)
+    empty_days, prev_broken, reuse_broken = [], [], []
+
     for d in days:
-        c = cat_of_weekday(d.weekday())
-        candidates = [e for e in employees
-                      if not is_absent(e["name"], d) and e["name"] != prev]
-        if not candidates:
-            available = [e for e in employees if not is_absent(e["name"], d)]
-            if not available:
-                # все отсутствуют - день остаётся пустым
-                schedule.append((d, ""))
-                prev = None
+        available = [e for e in employees if not is_absent(e["name"], d)]
+        assigned = {}
+        used = set()
+        for ti, t in enumerate(act):
+            # приоритет ограничений: разные люди -> не два дня подряд -> назначить
+            cands = [e for e in available
+                     if e["name"] not in used and e["name"] not in prev]
+            relax = None
+            if not cands:
+                cands = [e for e in available if e["name"] not in used]
+                if cands:
+                    relax = "prev"          # нарушаем "не два подряд"
+                else:
+                    cands = list(available)  # один человек на два типа
+                    relax = "reuse"
+            if not cands:
+                assigned[t] = ""
+                if d not in empty_days:
+                    empty_days.append(d)
                 continue
-            # вчерашний дежурный - единственный доступный: правило нарушить придётся
-            candidates = available
-        best, best_cost = None, None
-        for e in candidates:
-            name = e["name"]
-            # чем меньше накоплено относительно целевого уровня - тем выше приоритет
-            cost = (total[name] + 1) / (target_total + 1e-9)
-            cost += (cat[name][c] + 1) / (target_cat[c] + 1e-9)
-            cost += random.random() * 1e-6   # снимает ничьи, результат живой
-            if best_cost is None or cost < best_cost:
-                best, best_cost = name, cost
-        cat[best][c] += 1
-        total[best] += 1
-        schedule.append((d, best))
-        prev = best
-    return schedule
+            best, best_cost = None, None
+            for e in cands:
+                name = e["name"]
+                cost = (cnt[name][ti] + 1) / (targets[ti] + 1e-9)
+                if dash_flag[name][ti]:
+                    cost += 100.0           # "нет данных" - в последнюю очередь
+                if relax == "prev" and name in prev:
+                    cost += 0.01            # если уж нарушать - то вынужденно
+                cost += random.random() * 1e-6   # снимает ничьи, результат живой
+                if best_cost is None or cost < best_cost:
+                    best, best_cost = name, cost
+            assigned[t] = best
+            used.add(best)
+            if relax == "prev" and best in prev:
+                prev_broken.append(d)
+            elif relax == "reuse":
+                reuse_broken.append(d)
+            if not dash_flag[best][ti]:
+                cnt[best][ti] += 1
+        prev = {v for v in assigned.values() if v}
+        schedule.append((d, assigned))
+
+    if empty_days:
+        warnings.append("Нет доступных сотрудников на даты: " +
+                        ", ".join(d.strftime("%d.%m") for d in empty_days))
+    if prev_broken:
+        warnings.append("Пришлось ставить сотрудника два дня подряд (не хватало "
+                        "людей) на даты: " +
+                        ", ".join(d.strftime("%d.%m") for d in prev_broken))
+    if reuse_broken:
+        warnings.append("Одному сотруднику пришлось назначить два типа в один день "
+                        "на даты: " + ", ".join(d.strftime("%d.%m") for d in reuse_broken))
+    return schedule, warnings
 
 
 # ------------------------------------------------------------------ экспорт --
-WD_ABBR = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-
-
-WD_ABBR = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-
-
-WD_ABBR = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-
-
-WD_ABBR = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-COUNT_HEADERS = ["Четверг", "Пятница", "Суббота", "Воскресение", "Будни"]
-
-
-def export_excel(path, year, month, schedule, employees, final):
-    from openpyxl.utils import get_column_letter
-
+def export_excel(path, year, month, schedule, employees, act, final_counts):
     wb = Workbook()
     thin = Side(style="thin", color="A6A6A6")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -148,29 +225,24 @@ def export_excel(path, year, month, schedule, employees, final):
 
     ndays = calendar.monthrange(year, month)[1]
 
-    # день -> список дежурных
-    duty_by_day = {}
-    for d, name in schedule:
-        duty_by_day.setdefault(d.day, []).append(name)
-
-    # Подсчёт дежурств сотрудника по категориям месяца (Чт/Пт/Сб/Вс/будни)
-    cat_counts = {e["name"]: [0] * 5 for e in employees}
-    for d, name in schedule:
-        wd = calendar.weekday(year, month, d.day)
-        cat_counts[name][cat_of_weekday(wd)] += 1
+    # день -> {ФИО: [типы]}
+    by_day = {d: {} for d in range(1, ndays + 1)}
+    for d, assigned in schedule:
+        for t, nm in assigned.items():
+            if nm:
+                by_day[d.day].setdefault(nm, []).append(t)
 
     ws = wb.active
     ws.title = "График"
-    last_col = ndays + 6   # дни месяца + 5 итоговых колонок
+    last_col = ndays + 1 + len(act) + 1
 
-    # Заголовок над всей таблицей
     title = ws.cell(row=1, column=1,
                     value="График дежурств - {} {}".format(MONTHS[month - 1], year))
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
     title.font = Font(bold=True, size=13)
     title.alignment = Alignment(horizontal="center", vertical="center")
 
-    # Строка 2: числа месяца + шапки итоговых колонок
+    # строка 2: ФИО, числа месяца, шапки типов и "Всего"
     name_head = ws.cell(row=2, column=1, value="ФИО")
     name_head.font = bold
     name_head.fill = header_fill
@@ -184,16 +256,22 @@ def export_excel(path, year, month, schedule, employees, final):
         head.alignment = center
         head.fill = weekend_head if wd >= 5 else header_fill
         ws.column_dimensions[get_column_letter(d + 1)].width = 5.5
-    for i, text in enumerate(COUNT_HEADERS):
+    for i, t in enumerate(act):
         col = ndays + 2 + i
-        head = ws.cell(row=2, column=col, value=text)
+        head = ws.cell(row=2, column=col, value=t)
         head.font = bold
         head.fill = count_fill
         head.border = border
         head.alignment = center
-        ws.column_dimensions[get_column_letter(col)].width = 11
+        ws.column_dimensions[get_column_letter(col)].width = 8
+    head = ws.cell(row=2, column=ndays + 2 + len(act), value="Всего")
+    head.font = bold
+    head.fill = count_fill
+    head.border = border
+    head.alignment = center
+    ws.column_dimensions[get_column_letter(ndays + 2 + len(act))].width = 9
 
-    # Строка 3: дни недели (под итоговыми колонками - пусто, но в рамках)
+    # строка 3: дни недели
     for d in range(1, ndays + 1):
         wd = calendar.weekday(year, month, d)
         cell = ws.cell(row=3, column=d + 1, value=WD_ABBR[wd])
@@ -202,12 +280,12 @@ def export_excel(path, year, month, schedule, employees, final):
         cell.font = small
         if wd >= 5:
             cell.fill = weekend_fill
-    for i in range(len(COUNT_HEADERS)):
+    for i in range(len(act) + 1):
         cell = ws.cell(row=3, column=ndays + 2 + i)
         cell.border = border
         cell.fill = count_fill
 
-    # Строки сотрудников: "Х" в дежурном дне, справа - подсчёт по категориям
+    # строки сотрудников: отметки типов в дни дежурств + итоги
     for r, e in enumerate(employees, 4):
         cell = ws.cell(row=r, column=1, value=e["name"])
         cell.border = border
@@ -220,45 +298,54 @@ def export_excel(path, year, month, schedule, employees, final):
             cell.font = small
             if wd >= 5:
                 cell.fill = weekend_fill
-            cell.value = "Х" if e["name"] in duty_by_day.get(d, []) else None
-        for i in range(5):
+            marks = by_day.get(d, {}).get(e["name"])
+            cell.value = "+".join(marks) if marks else None
+        for i, t in enumerate(act):
             cell = ws.cell(row=r, column=ndays + 2 + i,
-                           value=cat_counts[e["name"]][i])
+                           value=final_counts.get(e["name"], [0] * len(act))[i])
             cell.border = border
             cell.alignment = center
             cell.fill = count_fill
+        cell = ws.cell(row=r, column=ndays + 2 + len(act),
+                       value=sum(final_counts.get(e["name"], [0] * len(act))))
+        cell.border = border
+        cell.alignment = center
+        cell.fill = count_fill
         ws.row_dimensions[r].height = 45
 
     ws.column_dimensions["A"].width = 28
     ws.freeze_panes = "B4"
 
-    # Лист 2: сводка по сотрудникам
+    # лист 2: сводка
     ws2 = wb.create_sheet("Сводка")
-    headers = ["ФИО"] + CAT_FULL + ["Всего"]
+    headers = ["ФИО"] + list(act) + ["Всего"]
     for col, text in enumerate(headers, 1):
         cell = ws2.cell(row=1, column=col, value=text)
         cell.font, cell.fill, cell.border, cell.alignment = bold, header_fill, border, center
     for r, e in enumerate(employees, 2):
-        row = [e["name"]] + final.get(e["name"], e["counts"][:])
-        row.append(sum(final.get(e["name"], e["counts"])))
+        row = [e["name"]] + final_counts.get(e["name"], [0] * len(act))
+        row.append(sum(final_counts.get(e["name"], [0] * len(act))))
         for col, value in enumerate(row, 1):
             cell = ws2.cell(row=r, column=col, value=value)
             cell.border = border
             if col > 1:
                 cell.alignment = center
-    for col, width in zip("ABCDEFG", (30, 11, 11, 11, 14, 14, 10)):
-        ws2.column_dimensions[col].width = width
+    for i, col in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:len(headers)]):
+        ws2.column_dimensions[col].width = 30 if i == 0 else 11
     wb.save(path)
+
 
 # ---------------------------------------------------------------------- GUI --
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("График дежурств")
-        self.employees = []      # [{"name": str, "counts": [5 int]}]
-        self.schedule = None
+        self.types = list(DEFAULT_TYPES)   # ["Х", "М1", ...]
+        self.employees = []                # [{"name": str, "counts": [число или "-"]}]
+        self.schedule = None               # [(дата, {тип: ФИО или ""})]
         self.final_counts = {}
         self.absences = []
+        self._act = []
         self._build_ui()
         self._load_config()
         self._fit_window()
@@ -302,34 +389,28 @@ class App(tk.Tk):
         left = ttk.LabelFrame(body, text="Сотрудники и уже отработанные дежурства", padding=6)
         left.pack(side="left", fill="both", expand=True)
 
-        self.emp_tree = ttk.Treeview(left, columns=("name",) + tuple(CAT_LABELS),
-                                     show="headings", height=10)
+        self.emp_tree = ttk.Treeview(left, columns=("name",), show="headings", height=8)
         self.emp_tree.heading("name", text="ФИО")
-        for c in CAT_LABELS:
-            self.emp_tree.heading(c, text=c)
-            self.emp_tree.column(c, width=55, anchor="center", stretch=False)
         self.emp_tree.column("name", width=190)
         self.emp_tree.pack(fill="both", expand=True)
         self.emp_tree.bind("<<TreeviewSelect>>", self._on_select_employee)
 
-        form = ttk.Frame(left)
-        form.pack(fill="x", pady=(8, 0))
-        ttk.Label(form, text="ФИО:").grid(row=0, column=0, sticky="w")
-        self.name_entry = ttk.Entry(form, width=24)
-        self.name_entry.grid(row=1, column=0, sticky="we", padx=(0, 8))
-        self.cat_entries = []
-        for i, label in enumerate(CAT_LABELS):
-            ttk.Label(form, text=label).grid(row=0, column=i + 1)
-            ent = ttk.Entry(form, width=6, justify="center")
-            ent.insert(0, "0")
-            ent.grid(row=1, column=i + 1, padx=2)
-            self.cat_entries.append(ent)
-        form.columnconfigure(0, weight=1)
+        self.form_frame = ttk.Frame(left)
+        self.form_frame.pack(fill="x", pady=(8, 0))
 
         btns = ttk.Frame(left)
         btns.pack(fill="x", pady=(8, 0))
         ttk.Button(btns, text="Добавить / Обновить", command=self._add_or_update).pack(side="left", padx=2)
         ttk.Button(btns, text="Удалить выбранных", command=self._delete_selected).pack(side="left", padx=2)
+
+        # управление типами дежурств
+        tmf = ttk.LabelFrame(left, text="Типы дежурств", padding=6)
+        tmf.pack(fill="x", pady=(8, 0))
+        ttk.Button(tmf, text="Добавить дежурство", command=self._add_type).pack(side="left")
+        ttk.Label(tmf, text="Удалить тип:").pack(side="left", padx=(10, 4))
+        self.type_box = ttk.Combobox(tmf, state="readonly", width=8)
+        self.type_box.pack(side="left")
+        ttk.Button(tmf, text="Удалить", command=self._del_type).pack(side="left", padx=6)
 
         # блок учёта отсутствий (отпуск, болезнь и т.п.)
         absf = ttk.LabelFrame(left, text="Отсутствия (отпуск, болезнь и т.п.)", padding=6)
@@ -351,7 +432,7 @@ class App(tk.Tk):
         ttk.Button(absf, text="Добавить отсутствие", command=self._add_absence).grid(row=1, column=4, padx=4)
         absf.columnconfigure(1, weight=1)
         self.abs_tree = ttk.Treeview(absf, columns=("name", "reason", "start", "end"),
-                                     show="headings", height=4)
+                                     show="headings", height=3)
         for col, text, w in (("name", "ФИО", 150), ("reason", "Причина", 95),
                              ("start", "С", 80), ("end", "По", 80)):
             self.abs_tree.heading(col, text=text)
@@ -364,21 +445,105 @@ class App(tk.Tk):
         right = ttk.LabelFrame(body, text="График", padding=6)
         right.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
-        self.sched_tree = ttk.Treeview(right, columns=("date", "wd", "name"),
-                                       show="headings", height=11)
-        for col, text, w in (("date", "Дата", 90), ("wd", "День", 100), ("name", "Дежурный", 160)):
-            self.sched_tree.heading(col, text=text)
-            self.sched_tree.column(col, width=w, anchor="center" if col != "name" else "w")
+        self.sched_tree = ttk.Treeview(right, columns=("date", "wd"), show="headings", height=11)
+        self.sched_tree.heading("date", text="Дата")
+        self.sched_tree.column("date", width=80, anchor="center")
+        self.sched_tree.heading("wd", text="День")
+        self.sched_tree.column("wd", width=100, anchor="center")
         self.sched_tree.pack(fill="both", expand=True)
 
-        self.stats_tree = ttk.Treeview(right, columns=("name",) + tuple(CAT_LABELS) + ("total",),
-                                       show="headings", height=4)
-        for col, text in (("name", "Итог: ФИО"),) + tuple((c, c) for c in CAT_LABELS) + (("total", "Всего"),):
-            self.stats_tree.heading(col, text=text)
-            self.stats_tree.column(col, width=60 if col != "name" else 160,
-                                   anchor="center" if col != "name" else "w")
+        self.stats_tree = ttk.Treeview(right, columns=("name", "total"), show="headings", height=4)
+        self.stats_tree.heading("name", text="Итог: ФИО")
+        self.stats_tree.column("name", width=160, anchor="w")
+        self.stats_tree.heading("total", text="Всего")
+        self.stats_tree.column("total", width=60, anchor="center")
         self.stats_tree.pack(fill="x", pady=(8, 0))
 
+    def _refresh_type_ui(self):
+        """Перестраивает колонки/форму/список типов под текущий список типов."""
+        cols = ("name",) + tuple(self.types)
+        self.emp_tree.configure(columns=cols)
+        self.emp_tree.heading("name", text="ФИО")
+        self.emp_tree.column("name", width=180)
+        for t in self.types:
+            self.emp_tree.heading(t, text=t)
+            self.emp_tree.column(t, width=48, anchor="center", stretch=False)
+        self._reload_emp_tree()
+
+        # форма ввода заново (число полей = числу типов)
+        for w in self.form_frame.winfo_children():
+            w.destroy()
+        ttk.Label(self.form_frame, text="ФИО:").grid(row=0, column=0, sticky="w")
+        self.name_entry = ttk.Entry(self.form_frame, width=22)
+        self.name_entry.grid(row=1, column=0, sticky="we", padx=(0, 8))
+        self.cat_entries = []
+        for i, t in enumerate(self.types):
+            ttk.Label(self.form_frame, text=t).grid(row=0, column=i + 1)
+            ent = ttk.Entry(self.form_frame, width=6, justify="center")
+            ent.insert(0, "0")
+            ent.grid(row=1, column=i + 1, padx=2)
+            self.cat_entries.append(ent)
+        self.form_frame.columnconfigure(0, weight=1)
+
+        self.type_box["values"] = tuple(self.types)
+        if self.types:
+            self.type_box.current(len(self.types) - 1)
+        else:
+            self.type_box.set("")
+
+    def _reload_emp_tree(self):
+        sel_names = set()
+        for item in self.emp_tree.selection():
+            sel_names.add(str(self.emp_tree.item(item)["values"][0]))
+        self.emp_tree.delete(*self.emp_tree.get_children())
+        for e in self.employees:
+            counts = list(e["counts"]) + [0] * (len(self.types) - len(e["counts"]))
+            self.emp_tree.insert("", "end", values=(e["name"], *counts),
+                                 open=False)
+        # восстановить выделение
+        for item in self.emp_tree.get_children():
+            if str(self.emp_tree.item(item)["values"][0]) in sel_names:
+                self.emp_tree.selection_add(item)
+
+    # --- типы дежурств ---
+    def _add_type(self):
+        t = simpledialog.askstring("Новый тип дежурства",
+                                   "Обозначение типа (например, М1 или Н):",
+                                   parent=self)
+        if t is None:
+            return
+        t = t.strip()
+        if not t:
+            messagebox.showwarning("Внимание", "Введите обозначение типа.")
+            return
+        if t in self.types:
+            messagebox.showwarning("Внимание", "Такой тип уже есть.")
+            return
+        self.types.append(t)
+        for e in self.employees:
+            e["counts"].append(0)     # новый тип сразу активен, баланс с нуля
+        self._refresh_type_ui()
+        self._refresh_absence_names()
+        self._save_config()
+
+    def _del_type(self):
+        if not self.types:
+            return
+        t = self.type_box.get()
+        if not t:
+            return
+        if not messagebox.askyesno(
+                "Удаление типа",
+                "Удалить тип «{}»? Счётчики этого типа будут потеряны.".format(t)):
+            return
+        i = self.types.index(t)
+        self.types.pop(i)
+        for e in self.employees:
+            if i < len(e["counts"]):
+                del e["counts"][i]
+        self._refresh_type_ui()
+        self._refresh_absence_names()
+        self._save_config()
 
     # --- данные сотрудников ---
     def _on_select_employee(self, _event=None):
@@ -388,7 +553,8 @@ class App(tk.Tk):
         values = self.emp_tree.item(sel[0])["values"]
         self.name_entry.delete(0, "end"); self.name_entry.insert(0, values[0])
         for i, ent in enumerate(self.cat_entries):
-            ent.delete(0, "end"); ent.insert(0, str(values[i + 1]))
+            raw = str(values[i + 1]) if i + 1 < len(values) else "0"
+            ent.delete(0, "end"); ent.insert(0, raw)
 
     def _read_form(self):
         name = self.name_entry.get().strip()
@@ -397,13 +563,11 @@ class App(tk.Tk):
             return None
         counts = []
         for ent in self.cat_entries:
-            try:
-                v = int(ent.get().strip() or "0")
-            except ValueError:
-                messagebox.showwarning("Внимание", "Счётчики дежурств должны быть целыми числами.")
-                return None
-            if v < 0:
-                messagebox.showwarning("Внимание", "Счётчики не могут быть отрицательными.")
+            v = parse_count(ent.get())
+            if v is None:
+                messagebox.showwarning(
+                    "Внимание",
+                    "Счётчики - целые числа либо \"-\" (нет данных).")
                 return None
             counts.append(v)
         return {"name": name, "counts": counts}
@@ -439,8 +603,11 @@ class App(tk.Tk):
         self.employees = []
         for item in self.emp_tree.get_children():
             v = self.emp_tree.item(item)["values"]
-            self.employees.append({"name": str(v[0]),
-                                   "counts": [int(x) for x in v[1:6]]})
+            counts = []
+            for i in range(len(self.types)):
+                raw = str(v[i + 1]) if i + 1 < len(v) else "0"
+                counts.append(_count_from(raw))
+            self.employees.append({"name": str(v[0]), "counts": counts})
         self._refresh_absence_names()
 
     # --- график ---
@@ -453,27 +620,62 @@ class App(tk.Tk):
             messagebox.showwarning("Внимание", "Добавьте хотя бы одного сотрудника.")
             return
         month, year = self._get_month()
-        self.schedule = build_schedule(self.employees, year, month, self.absences)
+        self.schedule, warnings = build_schedule(self.employees, year, month,
+                                                 self.types, self.absences)
+        self._act = active_types(self.employees, self.types)
+        if not self.schedule:
+            messagebox.showerror("Ошибка", "\n".join(warnings) or "Не удалось построить график.")
+            return
+
+        # настройка колонок графика под активные типы
+        cols = ("date", "wd") + tuple(self._act)
+        self.sched_tree.configure(columns=cols)
+        self.sched_tree.heading("date", text="Дата")
+        self.sched_tree.column("date", width=80, anchor="center")
+        self.sched_tree.heading("wd", text="День")
+        self.sched_tree.column("wd", width=100, anchor="center")
+        for t in self._act:
+            self.sched_tree.heading(t, text=t)
+            self.sched_tree.column(t, width=110, anchor="w")
+
         self.sched_tree.delete(*self.sched_tree.get_children())
-        for d, name in self.schedule:
+        for d, assigned in self.schedule:
             self.sched_tree.insert("", "end",
-                                   values=(d.strftime("%d.%m"), WEEKDAYS_FULL[d.weekday()], name or "—"))
-        empty_days = [d for d, name in self.schedule if not name]
-        if empty_days:
-            messagebox.showwarning(
-                "Внимание",
-                "Нет доступных сотрудников на даты:\n" +
-                ", ".join(d.strftime("%d.%m") for d in empty_days))
-        self.final_counts = {e["name"]: list(e["counts"]) for e in self.employees}
-        for d, name in self.schedule:
-            if not name:
-                continue
-            c = cat_of_weekday(d.weekday())
-            self.final_counts[name][c] += 1
+                                   values=(d.strftime("%d.%m"),
+                                           WEEKDAYS_FULL[d.weekday()],
+                                           *[assigned.get(t) or "—" for t in self._act]))
+
+        # итоги
+        self.final_counts = {e["name"]: [0] * len(self._act) for e in self.employees}
+        for d, assigned in schedule:
+            for ti, t in enumerate(self._act):
+                nm = assigned.get(t)
+                if nm:
+                    self.final_counts[nm][ti] += 1
+
+        cols = ("name",) + tuple(self._act) + ("total",)
+        self.stats_tree.configure(columns=cols)
+        self.stats_tree.heading("name", text="Итог: ФИО")
+        self.stats_tree.column("name", width=160, anchor="w")
+        for t in self._act:
+            self.stats_tree.heading(t, text=t)
+            self.stats_tree.column(t, width=60, anchor="center")
+        self.stats_tree.heading("total", text="Всего")
+        self.stats_tree.column("total", width=60, anchor="center")
+
         self.stats_tree.delete(*self.stats_tree.get_children())
         for name, counts in self.final_counts.items():
             self.stats_tree.insert("", "end", values=(name, *counts, sum(counts)))
+
+        if warnings:
+            messagebox.showwarning("Замечания", "\n".join(warnings))
         self._save_config()
+
+    def _counts_of(self, name):
+        for e in self.employees:
+            if e["name"] == name:
+                return e["counts"]
+        return []
 
     def _export(self):
         if not self.schedule:
@@ -490,7 +692,8 @@ class App(tk.Tk):
         if not path:
             return
         try:
-            export_excel(path, year, month, self.schedule, self.employees, self.final_counts)
+            export_excel(path, year, month, self.schedule, self.employees,
+                         self._act, self.final_counts)
         except PermissionError:
             messagebox.showerror("Ошибка", "Файл открыт в Excel - закройте его и повторите экспорт.")
             return
@@ -541,26 +744,54 @@ class App(tk.Tk):
     def _save_config(self):
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump({"employees": self.employees, "absences": self.absences},
+                json.dump({"types": self.types,
+                           "employees": self.employees,
+                           "absences": self.absences},
                           f, ensure_ascii=False, indent=2)
         except OSError:
             pass
 
     def _load_config(self):
+        data = None
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict) and "employees" in data:
-                self.employees = data["employees"]
-                self.absences = data.get("absences", [])
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and "employees" in data:
+            self.employees = data["employees"]
+            self.absences = data.get("absences", [])
+            if isinstance(data.get("types"), list) and data["types"]:
+                self.types = [str(t) for t in data["types"]]
             else:
-                self.employees = data   # старый формат: просто список сотрудников
-        except (OSError, ValueError, KeyError):
-            pass
+                self.types = list(DEFAULT_TYPES)
+        elif isinstance(data, list):
+            self.employees = data          # совсем старый формат
+            self.absences = []
+            self.types = list(DEFAULT_TYPES)
+        # выравнивание счётчиков и миграция старой 5-категорийной модели
         for e in self.employees:
-            self.emp_tree.insert("", "end", values=(e["name"], *e["counts"]))
+            c = e.get("counts", [])
+            if len(c) != len(self.types):
+                if len(c) == 5 and self.types == DEFAULT_TYPES:
+                    # старые категории (Чт, Пт, Сб, Вс, будни) -> сумма в "Х"
+                    e["counts"] = [sum(int(x) for x in c if not is_dash(x))]
+                else:
+                    e["counts"] = (list(c) + [0] * len(self.types))[:len(self.types)]
+        self._refresh_type_ui()
         self._sync_absences_tree()
         self._refresh_absence_names()
+
+
+def _count_from(raw):
+    s = str(raw).strip()
+    if s in DASHES:
+        return "-"
+    try:
+        v = int(s or "0")
+    except ValueError:
+        v = 0
+    return max(0, v)
 
 
 if __name__ == "__main__":
