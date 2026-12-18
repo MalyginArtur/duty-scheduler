@@ -221,6 +221,8 @@ def export_excel(path, year, month, schedule, employees, act, final_counts,
     count_fill = PatternFill("solid", fgColor="E2EFDA")
     absence_fill = PatternFill("solid", fgColor="F8CBAD")
     absence_font = Font(size=8, italic=True, color="9C0006")
+    absence_fill = PatternFill("solid", fgColor="F8CBAD")
+    absence_font = Font(size=8, italic=True, color="9C0006")
     bold = Font(bold=True)
     small = Font(size=8)
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -234,6 +236,25 @@ def export_excel(path, year, month, schedule, employees, act, final_counts,
         for t, nm in assigned.items():
             if nm:
                 by_day[d.day].setdefault(nm, []).append(t)
+
+    # периоды отсутствий сотрудника в пределах месяца: (день_с, день_по, причина)
+    def absence_spans(name):
+        res = []
+        m0 = datetime.date(year, month, 1)
+        m1 = datetime.date(year, month, ndays)
+        for a in (absences or []):
+            if a.get("name") != name:
+                continue
+            try:
+                sd = datetime.date.fromisoformat(a.get("start", ""))
+                ed = datetime.date.fromisoformat(a.get("end", ""))
+            except ValueError:
+                continue
+            a1, b1 = max(sd, m0), min(ed, m1)
+            if a1 <= b1:
+                res.append((a1.day, b1.day, a.get("reason") or "Отсутствует"))
+        res.sort()
+        return res
 
     # периоды отсутствий сотрудника в пределах месяца: (день_с, день_по, причина)
     def absence_spans(name):
@@ -372,8 +393,8 @@ def export_excel(path, year, month, schedule, employees, act, final_counts,
             cell.border = border
             if col > 1:
                 cell.alignment = center
-    for i, col in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:len(headers)]):
-        ws2.column_dimensions[col].width = 30 if i == 0 else 11
+    for i in range(len(headers)):
+        ws2.column_dimensions[get_column_letter(i + 1)].width = 30 if i == 0 else 11
     wb.save(path)
 
 
@@ -388,6 +409,8 @@ class App(tk.Tk):
         self.final_counts = {}
         self.absences = []
         self._act = []
+        self._built = None               # (год, месяц) построенного графика
+        self._built = None               # (год, месяц) построенного графика
         self._build_ui()
         self._load_config()
         self._fit_window()
@@ -402,6 +425,58 @@ class App(tk.Tk):
             max(0, (self.winfo_screenwidth() - w) // 2),
             max(0, (self.winfo_screenheight() - h) // 2)))
         self.minsize(w, h)
+
+    def _center_dialog(self, win):
+        """Размер и позиция диалогового окна: по центру главного окна."""
+        win.update_idletasks()
+        w = min(win.winfo_reqwidth() + 4, self.winfo_screenwidth() - 40)
+        h = win.winfo_reqheight() + 4
+        win.geometry("{}x{}+{}+{}".format(
+            w, h,
+            max(0, self.winfo_rootx() + (self.winfo_width() - w) // 2),
+            max(0, self.winfo_rooty() + (self.winfo_height() - h) // 2)))
+
+    def _msg(self, title, text):
+        """Широкое окно оповещения (примерно вдвое шире стандартного messagebox)."""
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        tk.Label(frm, text=text, justify="left", wraplength=640,
+                 font=("DejaVu Sans", 11)).pack(anchor="w")
+        btn = ttk.Button(frm, text="OK", command=win.destroy)
+        btn.pack(pady=(12, 0))
+        btn.focus_set()
+        self._center_dialog(win)
+        win.grab_set()
+        win.wait_window()
+
+    def _ask(self, title, text):
+        """Широкий диалог Да/Нет; возвращает True/False."""
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        tk.Label(frm, text=text, justify="left", wraplength=640,
+                 font=("DejaVu Sans", 11)).pack(anchor="w")
+        row = ttk.Frame(frm)
+        row.pack(pady=(12, 0))
+        result = {"v": False}
+
+        def _yes():
+            result["v"] = True
+            win.destroy()
+
+        ttk.Button(row, text="Да", command=_yes).pack(side="left", padx=6)
+        ttk.Button(row, text="Нет", command=win.destroy).pack(side="left", padx=6)
+        self._center_dialog(win)
+        win.grab_set()
+        win.wait_window()
+        return result["v"]
 
     def _center_dialog(self, win):
         """Размер и позиция диалогового окна: по центру главного окна."""
@@ -619,6 +694,8 @@ class App(tk.Tk):
         self._refresh_type_ui()
         self._refresh_absence_names()
         self._save_config()
+        if self.schedule:
+            self._build()
 
     def _del_type(self):
         if not self.types:
@@ -638,6 +715,8 @@ class App(tk.Tk):
         self._refresh_type_ui()
         self._refresh_absence_names()
         self._save_config()
+        if self.schedule:
+            self._build()
 
     # --- данные сотрудников ---
     def _on_select_employee(self, _event=None):
@@ -705,18 +784,39 @@ class App(tk.Tk):
         self._refresh_absence_names()
 
     # --- график ---
+    def _year_error(self):
+        text = "Введите год числом от 2020 до 2100."
+        if hasattr(self, "_msg"):
+            self._msg("Ошибка", text)
+        else:
+            self._msg("Ошибка", text)
+
     def _get_month(self):
-        return MONTHS.index(self.month_box.get()) + 1, int(self.year_spin.get())
+        """(месяц, год) или None, если год введён некорректно."""
+        try:
+            year = int(self.year_spin.get().strip())
+        except ValueError:
+            self._year_error()
+            return None
+        if not 2020 <= year <= 2100:
+            self._year_error()
+            return None
+        return MONTHS.index(self.month_box.get()) + 1, year
 
     def _build(self):
         self._sync_from_tree()
         if len(self.employees) < 1:
             self._msg("Внимание", "Добавьте хотя бы одного сотрудника.")
             return
-        month, year = self._get_month()
+        res = self._get_month()
+        if not res:
+            return
+        month, year = res
         self.schedule, warnings = build_schedule(self.employees, year, month,
                                                  self.types, self.absences)
         self._act = active_types(self.employees, self.types)
+        self._built = (year, month)
+        self._built = (year, month)
         if not self.schedule:
             self._msg("Ошибка", "\n".join(warnings) or "Не удалось построить график.")
             return
@@ -765,12 +865,6 @@ class App(tk.Tk):
             self._msg("Замечания", "\n".join(warnings))
         self._save_config()
 
-    def _counts_of(self, name):
-        for e in self.employees:
-            if e["name"] == name:
-                return e["counts"]
-        return []
-
     def _export(self):
         if not self.schedule:
             self._msg("Внимание", "Сначала составьте график.")
@@ -778,12 +872,22 @@ class App(tk.Tk):
         if Workbook is None:
             self._msg("Ошибка", "Не установлена библиотека openpyxl.")
             return
-        month, year = self._get_month()
+        if self._built:
+            year, month = self._built
+        else:
+            res = self._get_month()
+            if not res:
+                return
+            month, year = res
         path = filedialog.asksaveasfilename(
             defaultextension=".xlsx",
             initialfile="График_{}_{}.xlsx".format(MONTHS[month - 1], year),
-            filetypes=[("Книга Excel", "*.xlsx")])
+            filetypes=[("Книга Excel", "*.xlsx")], confirmoverwrite=False)
         if not path:
+            return
+        if os.path.exists(path) and not self._ask(
+                "Замена файла",
+                "Файл\n{}\nуже существует. Заменить его?".format(path)):
             return
         try:
             export_excel(path, year, month, self.schedule, self.employees,
@@ -828,6 +932,12 @@ class App(tk.Tk):
                 "Внимание",
                 "Период отсутствия не пересекается с выбранным месяцем "
                 "({} {}) - на его график он не повлияет.".format(MONTHS[month - 1], year))
+        dup = any(a["name"] == name and a["reason"] == reason
+                  and a["start"] == start.isoformat() and a["end"] == end.isoformat()
+                  for a in self.absences)
+        if dup:
+            self._msg("Внимание", "Такое отсутствие уже добавлено.")
+            return
         self.absences.append({"name": name, "reason": reason,
                               "start": start.isoformat(), "end": end.isoformat()})
         self._sync_absences_tree()
@@ -854,8 +964,15 @@ class App(tk.Tk):
                            "employees": self.employees,
                            "absences": self.absences},
                           f, ensure_ascii=False, indent=2)
-        except OSError:
-            pass
+            self._save_warned = False
+        except OSError as ex:
+            # сообщаем один раз, чтобы не заваливать пользователя окнами
+            if not getattr(self, "_save_warned", False):
+                self._save_warned = True
+                self._msg("Ошибка сохранения",
+                          "Не удалось сохранить данные в файл:\n{}\n{}\n\n"
+                          "Проверьте права доступа к папке. Пока программа не закрыта, "
+                          "данные хранятся в памяти.".format(CONFIG_PATH, ex))
 
     def _load_config(self):
         data = None
@@ -864,24 +981,55 @@ class App(tk.Tk):
                 data = json.load(f)
         except (OSError, ValueError):
             data = None
-        if isinstance(data, dict) and "employees" in data:
-            self.employees = data["employees"]
-            self.absences = data.get("absences", [])
+        if isinstance(data, dict) and isinstance(data.get("employees"), list):
+            self.absences = data.get("absences") if isinstance(data.get("absences"), list) else []
             if isinstance(data.get("types"), list) and data["types"]:
                 self.types = [str(t) for t in data["types"]]
             else:
                 self.types = list(DEFAULT_TYPES)
         elif isinstance(data, list):
-            self.employees = data          # совсем старый формат
+            data = {"employees": data}       # совсем старый формат
             self.absences = []
             self.types = list(DEFAULT_TYPES)
+        else:
+            data = {"employees": []}
+        # сотрудники: только словари с корректным именем и списком счётчиков
+        clean = []
+        for e in data["employees"]:
+            if not isinstance(e, dict):
+                continue
+            name = e.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            counts = e.get("counts")
+            if not isinstance(counts, list):
+                counts = []
+            clean.append({"name": name.strip(), "counts": counts})
+        self.employees = clean
+        # отсутствия: имя должно существовать, даты - корректные ISO; битые записи отбрасываются
+        ok_abs, known = [], {e["name"] for e in self.employees}
+        for a in self.absences:
+            if not isinstance(a, dict) or a.get("name") not in known:
+                continue
+            try:
+                sd = datetime.date.fromisoformat(str(a.get("start", "")))
+                ed = datetime.date.fromisoformat(str(a.get("end", "")))
+            except ValueError:
+                continue
+            ok_abs.append({"name": a["name"],
+                           "reason": str(a.get("reason") or "Без причины"),
+                           "start": sd.isoformat(), "end": ed.isoformat()})
+        self.absences = ok_abs
         # выравнивание счётчиков и миграция старой 5-категорийной модели
         for e in self.employees:
-            c = e.get("counts", [])
+            c = e["counts"]
             if len(c) != len(self.types):
                 if len(c) == 5 and self.types == DEFAULT_TYPES:
                     # старые категории (Чт, Пт, Сб, Вс, будни) -> сумма в "Х"
-                    e["counts"] = [sum(int(x) for x in c if not is_dash(x))]
+                    try:
+                        e["counts"] = [sum(int(x) for x in c if not is_dash(x))]
+                    except (TypeError, ValueError):
+                        e["counts"] = [0]
                 else:
                     e["counts"] = (list(c) + [0] * len(self.types))[:len(self.types)]
         self._refresh_type_ui()
