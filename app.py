@@ -211,7 +211,7 @@ def build_schedule(employees, year, month, types, absences=None):
 
 # ------------------------------------------------------------------ экспорт --
 def export_excel(path, year, month, schedule, employees, act, final_counts,
-                 absences=None):
+                 absences=None, stats_matrix=None):
     wb = Workbook()
     thin = Side(style="thin", color="A6A6A6")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -379,23 +379,84 @@ def export_excel(path, year, month, schedule, employees, act, final_counts,
     ws.column_dimensions["A"].width = 28
     ws.freeze_panes = "B4"
 
-    # лист 2: сводка
+    # лист 2: сводка - разбивка по категориям дней (статистика + месяц)
     ws2 = wb.create_sheet("Сводка")
-    headers = ["ФИО"] + list(act) + ["Всего"]
+    headers, cells = ["ФИО"], []
+    for ti, t in enumerate(act):
+        for c in STAT_CATS:
+            headers.append("{}:{}".format(t, c))
+            cells.append((ti, c))
+        headers.append("{}:Σ".format(t))
+        cells.append((ti, None))
+    headers.append("Всего")
     for col, text in enumerate(headers, 1):
         cell = ws2.cell(row=1, column=col, value=text)
         cell.font, cell.fill, cell.border, cell.alignment = bold, header_fill, border, center
     for r, e in enumerate(employees, 2):
-        row = [e["name"]] + final_counts.get(e["name"], [0] * len(act))
-        row.append(sum(final_counts.get(e["name"], [0] * len(act))))
+        mrow = (stats_matrix or {}).get(e["name"], {})
+        row, total, any_num = [e["name"]], 0, False
+        for ti, t in enumerate(act):
+            vals = list(mrow.get(t, [0] * len(STAT_CATS)))[:len(STAT_CATS)]
+            vals += ["-"] * (len(STAT_CATS) - len(vals))
+            row.extend(vals)
+            nums = [int(v) for v in vals if isinstance(v, int)]
+            s = sum(nums) if nums else "-"
+            row.append(s)
+            if nums:
+                total += s
+                any_num = True
+        row.append(total)
         for col, value in enumerate(row, 1):
             cell = ws2.cell(row=r, column=col, value=value)
             cell.border = border
             if col > 1:
                 cell.alignment = center
     for i in range(len(headers)):
-        ws2.column_dimensions[get_column_letter(i + 1)].width = 30 if i == 0 else 11
+        ws2.column_dimensions[get_column_letter(i + 1)].width = 30 if i == 0 else 9
     wb.save(path)
+
+
+# ------------------------------------------------------------- статистика --
+STAT_CATS = ["Чт", "Пт", "Сб", "Вс", "Будни"]
+
+
+def cat_of_wd(wd):
+    """Категория дня недели: Пн-Ср -> Будни, далее Чт, Пт, Сб, Вс."""
+    return ["Будни", "Будни", "Будни", "Чт", "Пт", "Сб", "Вс"][wd]
+
+
+def stats_sum_row(vals):
+    """Сумма чисел по категории; '-', если чисел нет."""
+    nums = [int(v) for v in vals if isinstance(v, int)]
+    return sum(nums) if nums else "-"
+
+
+def final_matrix(employees, act, schedule):
+    """{ФИО: {тип: [Чт, Пт, Сб, Вс, Будни]}}: введённая статистика плюс
+    назначения построенного месяца по категориям дней недели."""
+    adds = {}
+    for e in employees:
+        adds[e["name"]] = {t: {c: 0 for c in STAT_CATS} for t in act}
+    for d, assigned in schedule:
+        c = cat_of_wd(d.weekday())
+        for t in act:
+            nm = assigned.get(t)
+            if nm and nm in adds:
+                adds[nm][t][c] += 1
+    matrix = {}
+    for e in employees:
+        st = e.get("stats") if isinstance(e.get("stats"), dict) else {}
+        row = {}
+        for t in act:
+            base = st.get(t) if isinstance(st.get(t), dict) else {}
+            vals = []
+            for c in STAT_CATS:
+                b = base.get(c, 0)
+                a = adds[e["name"]][t][c]
+                vals.append(0 if is_dash(b) else int(b) + a)
+            row[t] = vals
+        matrix[e["name"]] = row
+    return matrix
 
 
 # ---------------------------------------------------------------------- GUI --
@@ -410,6 +471,8 @@ class App(tk.Tk):
         self.absences = []
         self._act = []
         self._built = None               # (год, месяц) построенного графика
+        self._final_matrix = None        # итоговая матрица по категориям дней
+        self._stats_trees = {}           # деревья окна "Ввод статистики"               # (год, месяц) построенного графика
         self._built = None               # (год, месяц) построенного графика
         self._build_ui()
         self._load_config()
@@ -580,6 +643,7 @@ class App(tk.Tk):
         self.type_box = ttk.Combobox(tmf, state="readonly", width=8)
         self.type_box.pack(side="left")
         ttk.Button(tmf, text="Удалить", command=self._del_type).pack(side="left", padx=6)
+        ttk.Button(tmf, text="Ввод статистики", command=self._open_stats).pack(side="left", padx=(10, 0))
 
         # блок учёта отсутствий (отпуск, болезнь и т.п.)
         absf = ttk.LabelFrame(left, text="Отсутствия (отпуск, болезнь и т.п.)", padding=6)
@@ -773,6 +837,7 @@ class App(tk.Tk):
         self._save_config()
 
     def _sync_from_tree(self):
+        old_stats = {e["name"]: e.get("stats", {}) for e in self.employees}
         self.employees = []
         for item in self.emp_tree.get_children():
             v = self.emp_tree.item(item)["values"]
@@ -780,7 +845,8 @@ class App(tk.Tk):
             for i in range(len(self.types)):
                 raw = str(v[i + 1]) if i + 1 < len(v) else "0"
                 counts.append(_count_from(raw))
-            self.employees.append({"name": str(v[0]), "counts": counts})
+            self.employees.append({"name": str(v[0]), "counts": counts,
+                                   "stats": old_stats.get(str(v[0]), {})})
         self._refresh_absence_names()
 
     # --- график ---
@@ -846,20 +912,39 @@ class App(tk.Tk):
                 nm = assigned.get(t)
                 if nm:
                     self.final_counts[nm][ti] += 1
+        self._final_matrix = final_matrix(self.employees, self._act, self.schedule)
 
-        cols = ("name",) + tuple(self._act) + ("total",)
-        self.stats_tree.configure(columns=cols)
-        self.stats_tree.heading("name", text="Итог: ФИО")
-        self.stats_tree.column("name", width=160, anchor="w")
-        for t in self._act:
-            self.stats_tree.heading(t, text=t)
-            self.stats_tree.column(t, width=60, anchor="center")
-        self.stats_tree.heading("total", text="Всего")
-        self.stats_tree.column("total", width=60, anchor="center")
+        ids, heads = ["name"], ["Итог: ФИО"]
+        for ti, t in enumerate(self._act):
+            for c in STAT_CATS:
+                ids.append("s{}_{}".format(ti, c))
+                heads.append("{}:{}".format(t, c))
+            ids.append("s{}_sum".format(ti))
+            heads.append("{}:Σ".format(t))
+        ids.append("total")
+        heads.append("Всего")
+        self.stats_tree.configure(columns=tuple(ids), show="headings")
+        for cid, text in zip(ids, heads):
+            self.stats_tree.heading(cid, text=text)
+            self.stats_tree.column(cid, width=220 if cid == "name" else 55,
+                                   anchor="w" if cid == "name" else "center")
 
         self.stats_tree.delete(*self.stats_tree.get_children())
-        for name, counts in self.final_counts.items():
-            self.stats_tree.insert("", "end", values=(name, *counts, sum(counts)))
+        for e in self.employees:
+            row = [e["name"]]
+            total, any_num = 0, False
+            mrow = self._final_matrix.get(e["name"], {})
+            for t in self._act:
+                vals = list(mrow.get(t, [0] * len(STAT_CATS)))[:len(STAT_CATS)]
+                vals += ["-"] * (len(STAT_CATS) - len(vals))
+                row.extend(vals)
+                s = stats_sum_row(vals)
+                row.append(s)
+                if isinstance(s, int):
+                    total += s
+                    any_num = True
+            row.append(total)
+            self.stats_tree.insert("", "end", values=tuple(row))
 
         if warnings:
             self._msg("Замечания", "\n".join(warnings))
@@ -891,7 +976,8 @@ class App(tk.Tk):
             return
         try:
             export_excel(path, year, month, self.schedule, self.employees,
-                         self._act, self.final_counts, self.absences)
+                         self._act, self.final_counts, self.absences,
+                         self._final_matrix)
         except PermissionError:
             self._msg("Ошибка", "Файл открыт в Excel - закройте его и повторите экспорт.")
             return
@@ -957,6 +1043,115 @@ class App(tk.Tk):
             self._build()
 
     # --- сохранение данных ---
+    # --- ввод статистики ---
+    def _open_stats(self):
+        if not self.employees:
+            self._msg("Внимание", "Сначала добавьте сотрудников.")
+            return
+        self._sync_from_tree()
+        win = tk.Toplevel(self)
+        win.title("Ввод статистики")
+        win.transient(self)
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self._stats_trees = {}
+        for t in self.types:
+            frame = ttk.Frame(nb, padding=8)
+            nb.add(frame, text=t)
+            cols = ("name",) + tuple(STAT_CATS) + ("sum",)
+            tree = ttk.Treeview(frame, columns=cols, show="headings",
+                                height=max(6, min(14, len(self.employees))))
+            tree.heading("name", text="ФИО")
+            tree.column("name", width=210, anchor="w")
+            for c in STAT_CATS:
+                tree.heading(c, text=c)
+                tree.column(c, width=70, anchor="center", stretch=False)
+            tree.heading("sum", text="Сумма")
+            tree.column("sum", width=70, anchor="center", stretch=False)
+            tree.pack(fill="both", expand=True)
+            tree.bind("<Double-1>",
+                      lambda ev, tr=tree: self._stats_edit(ev, tr))
+            for e in self.employees:
+                st = e.get("stats", {}).get(t)
+                vals = [st.get(c, 0) if isinstance(st, dict) else 0
+                        for c in STAT_CATS]
+                vals = [0 if is_dash(v) else v for v in vals]
+                tree.insert("", "end",
+                            values=(e["name"], *vals, stats_sum_row(vals)))
+            ttk.Label(frame, wraplength=520, justify="left",
+                      text="Двойной клик по ячейке - ввод числа или \"-\" (нет данных); "
+                           "Enter или клик в сторону - записать. После «Сохранить статистику» "
+                           "сумма по типу попадёт в счётчик сотрудника."
+                      ).pack(anchor="w", pady=(6, 0))
+            self._stats_trees[t] = tree
+        btnf = ttk.Frame(win, padding=(8, 0, 8, 8))
+        btnf.pack(fill="x")
+        ttk.Button(btnf, text="Сохранить статистику",
+                   command=lambda: self._save_stats(win)).pack(side="left")
+        ttk.Button(btnf, text="Закрыть", command=win.destroy).pack(side="left", padx=8)
+        win.grab_set()
+
+    def _stats_edit(self, event, tree):
+        item = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if not item or not col.startswith("#"):
+            return
+        k = int(col[1:])
+        if not 2 <= k <= 1 + len(STAT_CATS):
+            return
+        ci = k - 2
+        b = tree.bbox(item, col)
+        if not b:
+            return
+        x, y, w, h = b
+        cur = str(tree.item(item)["values"][ci + 1])
+        ent = tk.Entry(tree, justify="center")
+        ent.place(x=x, y=y, width=w, height=h)
+        ent.insert(0, "" if is_dash(cur) else cur)
+        ent.focus_set()
+
+        def commit(_ev=None):
+            raw = ent.get().strip()
+            if raw in DASHES or raw == "":
+                v = "-"
+            else:
+                try:
+                    v = int(raw)
+                except ValueError:
+                    self._msg("Внимание", "Введите целое число или \"-\" (нет данных).")
+                    ent.destroy()
+                    return
+            vals = list(tree.item(item)["values"])
+            vals[ci + 1] = v
+            vals[1 + len(STAT_CATS)] = stats_sum_row(vals[1:1 + len(STAT_CATS)])
+            tree.item(item, values=vals)
+            ent.destroy()
+
+        ent.bind("<Return>", commit)
+        ent.bind("<FocusOut>", commit)
+
+    def _save_stats(self, win=None):
+        by_name = {e["name"]: e for e in self.employees}
+        for t, tree in self._stats_trees.items():
+            if t not in self.types:
+                continue
+            i = self.types.index(t)
+            for item in tree.get_children():
+                v = tree.item(item)["values"]
+                name = str(v[0])
+                if name not in by_name:
+                    continue
+                stats = {c: str(v[ci + 1]) for ci, c in enumerate(STAT_CATS)}
+                e = by_name[name]
+                e.setdefault("stats", {})[t] = stats
+                e["counts"][i] = stats_sum_row(list(stats.values()))
+        self._refresh_type_ui()
+        self._save_config()
+        if win:
+            win.destroy()
+        if self.schedule:
+            self._build()
+
     def _save_config(self):
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -993,7 +1188,6 @@ class App(tk.Tk):
             self.types = list(DEFAULT_TYPES)
         else:
             data = {"employees": []}
-        # сотрудники: только словари с корректным именем и списком счётчиков
         clean = []
         for e in data["employees"]:
             if not isinstance(e, dict):
@@ -1004,9 +1198,14 @@ class App(tk.Tk):
             counts = e.get("counts")
             if not isinstance(counts, list):
                 counts = []
-            clean.append({"name": name.strip(), "counts": counts})
+            raw_stats = e.get("stats") if isinstance(e.get("stats"), dict) else {}
+            stats = {}
+            for tname, tvals in raw_stats.items():
+                if isinstance(tvals, dict):
+                    stats[tname] = {c: (0 if is_dash(v) else v)
+                                    for c, v in tvals.items()}
+            clean.append({"name": name.strip(), "counts": counts, "stats": stats})
         self.employees = clean
-        # отсутствия: имя должно существовать, даты - корректные ISO; битые записи отбрасываются
         ok_abs, known = [], {e["name"] for e in self.employees}
         for a in self.absences:
             if not isinstance(a, dict) or a.get("name") not in known:
@@ -1020,12 +1219,10 @@ class App(tk.Tk):
                            "reason": str(a.get("reason") or "Без причины"),
                            "start": sd.isoformat(), "end": ed.isoformat()})
         self.absences = ok_abs
-        # выравнивание счётчиков и миграция старой 5-категорийной модели
         for e in self.employees:
             c = e["counts"]
             if len(c) != len(self.types):
                 if len(c) == 5 and self.types == DEFAULT_TYPES:
-                    # старые категории (Чт, Пт, Сб, Вс, будни) -> сумма в "Х"
                     try:
                         e["counts"] = [sum(int(x) for x in c if not is_dash(x))]
                     except (TypeError, ValueError):
